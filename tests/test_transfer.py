@@ -7,9 +7,12 @@ that is half a file.
 
 from __future__ import annotations
 
+import hashlib
+
+import httpx
 import pytest
 
-from hfdl import transfer
+from hfdl import manager, transfer
 from hfdl.i18n import Failure
 
 
@@ -91,8 +94,6 @@ def test_a_redirect_that_only_a_get_gets_is_followed(tmp_path):
     bytes; the redirect has to be walked, the resume kept, and the token left
     behind at the first host.
     """
-    import httpx
-
     payload = b"0123456789" * 50
     seen = []
 
@@ -128,6 +129,75 @@ def test_a_redirect_that_only_a_get_gets_is_followed(tmp_path):
     cdn = [r for r in seen if r.url.host != "modelscope.cn"]
     assert cdn and all("authorization" not in r.headers for r in cdn)
     assert cdn[-1].headers["range"] == "bytes=120-"
+
+
+@pytest.mark.parametrize("download_mode", ["fresh", "resumed", "range_ignored", "no_remote_hash"])
+def test_manager_saves_the_checksum_of_completed_bytes(tmp_path, download_mode):
+    payload = b"model payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    destination = tmp_path / "model file.bin"
+    download_url = "https://huggingface.co/org/model/resolve/main/model%20file.bin"
+    page_url = "https://huggingface.co/org/model/blob/main/model%20file.bin"
+    if download_mode in ("resumed", "range_ignored"):
+        prefix = payload[:5] if download_mode == "resumed" else b"wrong"
+        transfer.part_path(destination).write_bytes(prefix)
+
+    def respond(request):
+        if request.method == "HEAD":
+            if download_mode == "no_remote_hash":
+                return httpx.Response(200, headers={"etag": "0" * 64})
+            return httpx.Response(200, headers={"x-linked-etag": digest})
+        if download_mode == "resumed":
+            assert request.headers["range"] == "bytes=5-"
+            return httpx.Response(206, content=payload[5:])
+        return httpx.Response(200, content=payload)
+
+    job = manager.Job(
+        destination.name, destination.name, download_url, destination, len(payload),
+        sha256_url=page_url,
+    )
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        manager.Manager()._run_one(client, job)
+
+    assert job.state == manager.DONE
+    assert destination.read_bytes() == payload
+    assert transfer.sha256_path(destination).read_text(encoding="utf-8") == (
+        f"# {page_url}\nSHA256 ({destination.name}) = {digest}\n"
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_checksum_mismatch_is_only_enforced_when_enabled(tmp_path, enabled):
+    destination = tmp_path / "model.bin"
+    digest = hashlib.sha256(b"good").hexdigest()
+    url = "https://huggingface.co/org/model/resolve/main/model.bin"
+    job = manager.Job(
+        "model.bin", "model.bin", url, destination, 4,
+        sha256_url=url.replace("/resolve/", "/blob/") if enabled else "",
+    )
+
+    def respond(request):
+        return (
+            httpx.Response(200, headers={"x-linked-etag": digest})
+            if request.method == "HEAD" else httpx.Response(200, content=b"bad!")
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        manager.Manager()._run_one(client, job)
+
+    assert job.state == (manager.FAILED if enabled else manager.DONE)
+    assert destination.exists() is not enabled
+    assert not transfer.part_path(destination).exists()
+    assert not transfer.sha256_path(destination).exists()
+
+
+def test_saving_a_checksum_preserves_an_existing_sidecar(tmp_path):
+    destination = tmp_path / "model.bin"
+    sidecar = transfer.sha256_path(destination)
+    sidecar.write_bytes(b"existing checksum")
+    with pytest.raises(FileExistsError):
+        transfer.write_sha256_sidecar(destination, "https://huggingface.co/file", "a" * 64)
+    assert sidecar.read_bytes() == b"existing checksum"
 
 
 @pytest.mark.parametrize("url, repo", [

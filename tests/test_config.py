@@ -61,6 +61,8 @@ def test_a_round_trip_keeps_everything(settings):
     settings.endpoint = "https://hf-mirror.com"
     settings.lang = "ru"
     settings.verify_ssl = False
+    settings.save_sha256 = True
+    settings.dark_theme = True
     settings.save()
 
     again = Settings.load()
@@ -68,6 +70,8 @@ def test_a_round_trip_keeps_everything(settings):
     assert again.endpoint == "https://hf-mirror.com"
     assert again.lang == "ru"
     assert again.verify_ssl is False
+    assert again.save_sha256 is True
+    assert again.dark_theme is True
 
 
 def test_certificate_checking_is_on_unless_switched_off_exactly(settings):

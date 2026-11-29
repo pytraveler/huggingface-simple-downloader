@@ -77,6 +77,8 @@ class Settings:
     recent_repos: list[str] = field(default_factory=list)
     recent_endpoints: list[str] = field(default_factory=list)
     geometry: str = ""
+    save_sha256: bool = False
+    dark_theme: bool = False
 
     @staticmethod
     def _remember(items: list[str], value: str) -> list[str]:
@@ -113,6 +115,8 @@ class Settings:
         settings.lang = settings.lang if settings.lang in ("en", "ru") else ""
         settings.verify_ssl = settings.verify_ssl is not False
         settings.repo_folder = bool(settings.repo_folder)
+        settings.save_sha256 = settings.save_sha256 is True
+        settings.dark_theme = settings.dark_theme is True
         settings.recent_paths = [str(p) for p in settings.recent_paths][:MAX_RECENT]
         settings.recent_repos = [str(r) for r in settings.recent_repos][:MAX_RECENT]
         settings.recent_endpoints = [str(e) for e in settings.recent_endpoints][:MAX_RECENT]

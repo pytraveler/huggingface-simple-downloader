@@ -5,6 +5,31 @@
 The number in the window title, the git tag and `src/hfdl/__init__.py` always say
 the same thing; the release workflow refuses to publish a tag that does not.
 
+## 1.4.0 - 2026-11-29
+
+### Added
+
+- Tick more files while a download is running to add them to the queue.
+  Unticking a file gives you 10 seconds to change your mind before the app
+  cancels it. When the queue finishes, choose whether to keep the cancelled
+  files' `.part` files for later.
+- The queue shows the full local path. Select a row to copy its path from the
+  field below the list. Double-click either path to open the containing folder.
+  If the download hasn't created that folder yet, the nearest existing parent
+  opens instead.
+- **Save .sha256 (Hugging Face)** writes a checksum file next to each new
+  download with the source page and the SHA-256 of the downloaded bytes. The app
+  verifies the checksum when Hugging Face supplies one. Off by default.
+  Thanks @balaccord for the suggestion in [#1](https://github.com/pytraveler/huggingface-simple-downloader/issues/1).
+- **Dark theme** switches the window's appearance and remembers your choice.
+- The repository field has **Paste** and **Copy** in its right-click menu and
+  a **Clear** button beside it.
+
+### Fixed
+
+- `Ctrl+V` and `Ctrl+C` work in the repository field with a Russian keyboard
+  layout.
+
 ## 1.3.2 - 2026-10-26
 
 ### Fixed

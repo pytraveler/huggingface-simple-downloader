@@ -42,9 +42,12 @@ DONE = "done"
 SKIPPED = "skipped"
 FAILED = "failed"
 CANCELLED = "cancelled"
+REMOVING = "removing"
+REMOVED = "removed"
 
 RATE_WINDOW = 5.0
 SAMPLE_EVERY = 0.35
+CANCEL_GRACE = 10.0
 
 
 @dataclass
@@ -67,6 +70,8 @@ class Job:
     mark_at: float = field(default=0.0, repr=False)
     mark_done: int = field(default=0, repr=False)
     prev_done: int = field(default=0, repr=False)
+    sha256_url: str = ""
+    cancel_at: float | None = field(default=None, init=False, repr=False)
 
     @property
     def name(self) -> str:
@@ -104,14 +109,17 @@ class Manager:
         self.events: queue.Queue[Text] = queue.Queue()
 
         self._lock = threading.Lock()
-        self._jobs: list[Job] = []
-        self._pending: queue.Queue[Job] = queue.Queue()
-        self._control = transfer.Control()
+        self._jobs: dict[str, Job] = {}
+        self._pending: deque[Job] = deque()
+        self._controls: dict[str, transfer.Control] = {}
+        self._selected: set[str] = set()
         self._samples: deque[tuple[float, int]] = deque()
         self._moved = 0
         self._last_sample = 0.0
         self._alive = 0
         self._running = False
+        self._paused = False
+        self._stopping = False
 
     @property
     def running(self) -> bool:
@@ -120,53 +128,124 @@ class Manager:
 
     @property
     def paused(self) -> bool:
-        return self._control.paused
+        with self._lock:
+            return self._paused
 
     def start(self, jobs: list[Job]) -> None:
         """Begin. Raises `Failure` before starting anything if the disk is too small."""
-        if self.running or not jobs:
+        if not jobs:
             return
-        needed = sum(
-            max(0, (job.size or 0) - transfer.measure(job.dest, job.size)[0])
-            for job in jobs
-            if job.size
-        )
-        transfer.check_space(jobs[0].dest.parent, needed)
-
         with self._lock:
-            self._jobs = jobs
-            self._pending = queue.Queue()
-            for job in jobs:
-                self._pending.put(job)
-            self._control = transfer.Control()
+            if self._running:
+                return
+            self._check_space(jobs)
+            self._jobs.clear()
+            self._selected = {job.path for job in jobs}
+            self._paused = self._stopping = False
             self._samples.clear()
             self._moved = 0
             self._last_sample = 0.0
-            self._running = True
-            self._alive = min(self.threads, len(jobs))
-            workers = [
-                threading.Thread(target=self._work, name=f"hfdl-{i + 1}", daemon=True)
-                for i in range(self._alive)
+            self._enqueue(jobs)
+
+    def select(self, paths: set[str], new_jobs: list[Job]) -> None:
+        """Apply file-list check marks to the current batch."""
+        with self._lock:
+            if self._stopping or not self._jobs:
+                return
+            self._selected = paths
+            deadline = transfer.now() + CANCEL_GRACE
+            for job in self._jobs.values():
+                if job.path in paths:
+                    job.cancel_at = None
+                elif job.state in (PENDING, RUNNING) and job.cancel_at is None:
+                    job.cancel_at = deadline
+
+            additions = [job for job in new_jobs if job.path not in self._jobs]
+            additions += [
+                job for job in self._jobs.values()
+                if job.state == REMOVED and job.path in paths and job.path not in self._controls
             ]
-        for worker in workers:
-            worker.start()
+            if additions:
+                self._check_space(additions, include_queue=True)
+                self._enqueue(additions)
+                self.events.put(i18n.MSG_ADDED.fmt(n=len(additions)))
+
+    def cancel_due(self) -> None:
+        moment = transfer.now()
+        with self._lock:
+            removed_pending = False
+            for job in self._jobs.values():
+                if job.cancel_at is None or job.cancel_at > moment:
+                    continue
+                job.cancel_at = None
+                if job.state == PENDING:
+                    self._remove(job)
+                    removed_pending = True
+                elif job.state == RUNNING:
+                    job.state = REMOVING
+                    self._controls[job.path].stop()
+            if removed_pending:
+                self._pending = deque(job for job in self._pending if job.state == PENDING)
+
+    def _check_space(self, jobs: list[Job], *, include_queue: bool = False) -> None:
+        needed = sum(
+            max(0, job.size - transfer.measure(job.dest, job.size)[0])
+            for job in jobs if job.size
+        )
+        if include_queue:
+            needed += sum(
+                max(0, (job.size or 0) - job.done)
+                for job in self._jobs.values() if job.state in (RUNNING, PENDING)
+            )
+        transfer.check_space(jobs[0].dest.parent, needed)
+
+    def _enqueue(self, jobs: list[Job]) -> None:
+        for job in jobs:
+            job.state = PENDING
+            self._jobs[job.path] = job
+            self._pending.append(job)
+        self._running = True
+        self._launch_workers()
+
+    def _launch_workers(self) -> None:
+        count = min(self.threads - self._alive, len(self._pending))
+        self._alive += count
+        for _ in range(count):
+            threading.Thread(target=self._work, name="hfdl-download", daemon=True).start()
 
     def pause(self) -> None:
-        self._control.pause()
+        with self._lock:
+            self._paused = True
+            for control in self._controls.values():
+                control.pause()
 
     def resume(self) -> None:
-        self._control.resume()
+        with self._lock:
+            self._paused = False
+            for control in self._controls.values():
+                control.resume()
 
     def stop(self) -> None:
-        self._control.stop()
+        with self._lock:
+            self._stopping = True
+            self._paused = False
+            for control in self._controls.values():
+                control.stop()
+            for job in self._pending:
+                job.state = CANCELLED
+            self._pending.clear()
+            for job in self._jobs.values():
+                job.cancel_at = None
 
     def snapshot(self) -> Snapshot:
         with self._lock:
-            jobs = tuple(copy.copy(job) for job in self._jobs)
+            jobs = tuple(copy.copy(job) for job in self._jobs.values())
             speed = self._rate()
             running = self._running
-        total = sum(job.size or job.total or 0 for job in jobs)
-        done = sum(min(job.done, job.size) if job.size else job.done for job in jobs)
+            paused = self._paused
+        displayed = [job for job in jobs if job.state != REMOVED]
+        total = sum(job.size or job.total or 0 for job in displayed)
+        done = sum(min(job.done, job.size) if job.size else job.done for job in displayed)
         counts: dict[str, int] = {}
         for job in jobs:
             counts[job.state] = counts.get(job.state, 0) + 1
@@ -174,7 +253,7 @@ class Manager:
         return Snapshot(
             jobs=jobs,
             running=running,
-            paused=self._control.paused,
+            paused=paused,
             total_bytes=total,
             done_bytes=done,
             speed=speed,
@@ -183,40 +262,57 @@ class Manager:
         )
 
     def _work(self) -> None:
-        client = make_client(verify=self.verify)
         try:
-            while True:
-                try:
-                    job = self._pending.get_nowait()
-                except queue.Empty:
-                    return
-                if self._control.stopped:
-                    self._set(job, CANCELLED)
-                    continue
-                self._run_one(client, job)
+            client = make_client(verify=self.verify)
+        except Exception as exc:
+            with self._lock:
+                while self._pending:
+                    self._failure(self._pending.popleft(), i18n.ERR_NETWORK.fmt(err=exc))
+            self._retire()
+            return
+        try:
+            with client:
+                while True:
+                    with self._lock:
+                        if not self._pending:
+                            return
+                        job = self._pending.popleft()
+                        job.state = RUNNING
+                        control = transfer.Control()
+                        if self._paused:
+                            control.pause()
+                        self._controls[job.path] = control
+                    try:
+                        self._run_one(client, job, control)
+                    finally:
+                        with self._lock:
+                            del self._controls[job.path]
+                            if job.state == REMOVED and job.path in self._selected and not self._stopping:
+                                self._enqueue([job])
         finally:
-            client.close()
             self._retire()
 
-    def _run_one(self, client: httpx.Client, job: Job) -> None:
-        have, complete = transfer.measure(job.dest, job.size)
-        if complete:
-            with self._lock:
-                job.done = job.size or have
-                job.state = SKIPPED
-            self.events.put(i18n.MSG_SKIP_FILE.fmt(name=job.name))
-            return
-
-        with self._lock:
-            job.state = RUNNING
-            job.done = job.prev_done = job.mark_done = have
-            job.resumed_from = have
-            job.mark_at = transfer.now()
-        if have:
-            self.events.put(i18n.MSG_RESUME_FILE.fmt(name=job.name, size=human_size(have)))
-
+    def _run_one(self, client: httpx.Client, job: Job, control: transfer.Control | None = None) -> None:
+        control = control or transfer.Control()
         try:
-            transfer.fetch(
+            control.checkpoint()
+            have, complete = transfer.measure(job.dest, job.size)
+            with self._lock:
+                if control.stopped:
+                    raise transfer.Cancelled()
+                if complete:
+                    job.done = job.size or have
+                    job.state = SKIPPED
+                    job.cancel_at = None
+                    self.events.put(i18n.MSG_SKIP_FILE.fmt(name=job.name))
+                    return
+                job.state = RUNNING
+                job.done = job.prev_done = job.mark_done = have
+                job.resumed_from = have
+                job.mark_at = transfer.now()
+            if have:
+                self.events.put(i18n.MSG_RESUME_FILE.fmt(name=job.name, size=human_size(have)))
+            result = transfer.fetch(
                 client,
                 job.url,
                 job.dest,
@@ -224,24 +320,34 @@ class Manager:
                 size=job.size,
                 retries=self.retries,
                 on_progress=lambda done, total, j=job: self._progress(j, done, total),
-                control=self._control,
+                control=control,
+                calculate_sha256=bool(job.sha256_url),
             )
-        except transfer.Cancelled:
-            self._set(job, CANCELLED)
-            return
-        except Failure as exc:
-            self._set(job, FAILED, exc.text)
-            self.events.put(i18n.MSG_FAIL_FILE.fmt(name=job.name, err=exc.text.en))
-            return
         except Exception as exc:
-            self._set(job, FAILED, i18n.ERR_NETWORK.fmt(err=exc))
-            self.events.put(i18n.MSG_FAIL_FILE.fmt(name=job.name, err=exc))
+            with self._lock:
+                if isinstance(exc, transfer.Cancelled) or control.stopped:
+                    if job.state == REMOVING:
+                        self._remove(job)
+                    else:
+                        job.state = CANCELLED
+                        job.speed = 0.0
+                else:
+                    self._failure(job, exc.text if isinstance(exc, Failure) else i18n.ERR_NETWORK.fmt(err=exc))
             return
+
+        if job.sha256_url:
+            try:
+                transfer.write_sha256_sidecar(result.path, job.sha256_url, result.local_sha256)
+            except OSError as exc:
+                self.events.put(i18n.WARN_SHA256_SIDECAR.fmt(
+                    name=transfer.sha256_path(job.dest).name, err=exc
+                ))
 
         with self._lock:
             job.state = DONE
             job.done = job.size or job.done
             job.speed = 0.0
+            job.cancel_at = None
         self.events.put(i18n.MSG_DONE_FILE.fmt(name=job.name))
 
     def _progress(self, job: Job, done: int, total: int | None) -> None:
@@ -275,11 +381,17 @@ class Manager:
         span = last_at - first_at
         return max(0.0, (last_b - first_b) / span) if span > 0 else 0.0
 
-    def _set(self, job: Job, state: str, error: Text | None = None) -> None:
-        with self._lock:
-            job.state = state
-            job.error = error
-            job.speed = 0.0
+    def _failure(self, job: Job, error: Text) -> None:
+        job.state = FAILED
+        job.error = error
+        job.speed = 0.0
+        job.cancel_at = None
+        self.events.put(i18n.MSG_FAIL_FILE.fmt(name=job.name, err=error.en))
+
+    def _remove(self, job: Job) -> None:
+        job.state = REMOVED
+        job.speed = 0.0
+        self.events.put(i18n.MSG_REMOVED.fmt(name=job.name))
 
     def _retire(self) -> None:
         """The last worker out reports the tally.
@@ -290,17 +402,21 @@ class Manager:
         """
         with self._lock:
             self._alive -= 1
+            if self._pending:
+                self._launch_workers()
+                return
             if self._alive > 0:
                 return
             self._running = False
+            self._paused = False
             self._samples.clear()
-            jobs = list(self._jobs)
-        if self._control.stopped:
-            self.events.put(i18n.MSG_STOPPED)
-        self.events.put(
-            i18n.MSG_FINISHED.fmt(
-                ok=sum(1 for job in jobs if job.state == DONE),
-                skip=sum(1 for job in jobs if job.state == SKIPPED),
-                fail=sum(1 for job in jobs if job.state in (FAILED, CANCELLED)),
+            jobs = self._jobs.values()
+            if self._stopping:
+                self.events.put(i18n.MSG_STOPPED)
+            self.events.put(
+                i18n.MSG_FINISHED.fmt(
+                    ok=sum(1 for job in jobs if job.state == DONE),
+                    skip=sum(1 for job in jobs if job.state == SKIPPED),
+                    fail=sum(1 for job in jobs if job.state in (FAILED, CANCELLED)),
+                )
             )
-        )

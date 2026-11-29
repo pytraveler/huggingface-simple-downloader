@@ -25,6 +25,7 @@ dropped connection is a retry and a retry is a resume.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -152,6 +153,7 @@ class Preflight:
     size: int | None = None
     sha256: str = ""
     resumable: bool = False
+    linked_sha256: str = ""
 
 
 def _headers(url: str, origin: str, token: str) -> dict[str, str]:
@@ -161,9 +163,8 @@ def _headers(url: str, origin: str, token: str) -> dict[str, str]:
     return head
 
 
-def _sha256_of(resp: httpx.Response) -> str:
-    """The sha256 when the Hub volunteers one. Reported, never enforced."""
-    for key in ("x-linked-etag", "etag"):
+def _sha256_of(resp: httpx.Response, *keys: str) -> str:
+    for key in keys:
         raw = (resp.headers.get(key) or "").strip('"W/ ')
         if HEX64.match(raw.lower()):
             return raw.lower()
@@ -201,10 +202,13 @@ def preflight(client: httpx.Client, url: str, token: str = "") -> Preflight:
     current = url
     size: int | None = None
     sha = ""
+    linked_sha = ""
     for _ in range(MAX_HOPS):
         resp = _hop(client, current, _headers(current, origin, token))
         size = size if size is not None else _size_of(resp)
-        sha = sha or _sha256_of(resp)
+        if current == url:
+            linked_sha = _sha256_of(resp, "x-linked-etag")
+        sha = sha or _sha256_of(resp, "x-linked-etag", "etag")
         if resp.status_code in REDIRECTS and resp.headers.get("location"):
             current = str(httpx.URL(current).join(resp.headers["location"]))
             continue
@@ -217,6 +221,7 @@ def preflight(client: httpx.Client, url: str, token: str = "") -> Preflight:
             sha256=sha,
             resumable=(resp.headers.get("accept-ranges") or "").lower() == "bytes"
             or resp.status_code == 206,
+            linked_sha256=linked_sha,
         )
     raise Failure(i18n.ERR_REDIRECTS.fmt(n=MAX_HOPS, url=url))
 
@@ -263,10 +268,39 @@ class Transfer:
     resumed_from: int
     attempts: int
     sha256: str = ""
+    local_sha256: str = ""
 
 
 def part_path(destination: Path) -> Path:
     return destination.with_name(destination.name + ".part")
+
+
+def sha256_path(destination: Path) -> Path:
+    return destination.with_name(destination.name + ".sha256")
+
+
+def write_sha256_sidecar(destination: Path, page_url: str, digest: str) -> None:
+    sidecar = sha256_path(destination)
+    name = destination.name
+    tag = "SHA256"
+    if any(char in name for char in "\\\r\n"):
+        name = name.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+        tag = "\\SHA256"
+    content = f"# {page_url}\n{tag} ({name}) = {digest}\n".encode("utf-8", "surrogateescape")
+    try:
+        output = sidecar.open("xb")
+    except FileExistsError:
+        if not sidecar.is_symlink() and sidecar.is_file():
+            with sidecar.open("rb") as existing:
+                if existing.read(len(content) + 1) == content:
+                    return
+        raise
+    try:
+        with output:
+            output.write(content)
+    except OSError:
+        sidecar.unlink(missing_ok=True)
+        raise
 
 
 def _pause_for(attempt: int) -> float:
@@ -285,6 +319,7 @@ def fetch(
     on_progress: ProgressFn | None = None,
     control: Control | None = None,
     chunk: int = CHUNK,
+    calculate_sha256: bool = False,
 ) -> Transfer:
     """Download `url` to `destination`, carrying on from a previous attempt."""
     control = control or Control()
@@ -299,16 +334,23 @@ def fetch(
         if size is not None and have >= size:
             have = 0
         try:
-            written, sha = _attempt(client, url, part, have, size, token, chunk, on_progress, control)
+            written, plan, local_sha = _attempt(
+                client, url, part, have, size, token, chunk, on_progress, control, calculate_sha256
+            )
+            control.checkpoint()
             if size is not None and written != size:
                 raise Failure(i18n.ERR_SIZE.fmt(want=size, got=written))
+            if local_sha and plan.linked_sha256 and local_sha != plan.linked_sha256:
+                part.unlink()
+                raise Failure(i18n.ERR_SHA256_MISMATCH.fmt(name=destination.name))
             os.replace(part, destination)
             return Transfer(
                 path=destination,
                 size=written,
                 resumed_from=started_at,
                 attempts=attempt,
-                sha256=sha,
+                sha256=plan.sha256,
+                local_sha256=local_sha,
             )
         except (Failure, Cancelled):
             raise
@@ -331,7 +373,8 @@ def _attempt(
     chunk: int,
     on_progress: ProgressFn | None,
     control: Control,
-) -> tuple[int, str]:
+    calculate_sha256: bool,
+) -> tuple[int, Preflight, str]:
     """One GET, redirects walked by hand here too.
 
     `preflight` has usually resolved the CDN link already, but not always:
@@ -339,11 +382,24 @@ def _attempt(
     GET. Without this loop the 302's own little HTML body would be written into
     the `.part` as if it were the file.
     """
+    digest = hashlib.sha256() if calculate_sha256 else None
+    if digest is not None and have:
+        with part.open("rb") as existing:
+            remaining = have
+            while remaining:
+                control.checkpoint()
+                block = existing.read(min(CHUNK, remaining))
+                if not block:
+                    raise OSError(f"{part} changed while reading its checksum")
+                digest.update(block)
+                remaining -= len(block)
+
     plan = preflight(client, url, token)
     origin = (urlparse(url).hostname or "").lower()
     current = plan.final_url
 
     for _ in range(MAX_HOPS):
+        control.checkpoint()
         head = _headers(current, origin, token)
         if have:
             head["Range"] = f"bytes={have}-"
@@ -359,6 +415,8 @@ def _attempt(
                 raise Failure(_explain(resp.status_code, current))
             if have and resp.status_code != 206:
                 have = 0
+                if digest is not None:
+                    digest = hashlib.sha256()
             total = size or plan.size or _total_from(resp, have)
 
             done = have
@@ -371,10 +429,12 @@ def _attempt(
                 for block in resp.iter_bytes(chunk):
                     control.checkpoint()
                     fh.write(block)
+                    if digest is not None:
+                        digest.update(block)
                     done += len(block)
                     if on_progress is not None:
                         on_progress(done, total)
-        return done, plan.sha256
+        return done, plan, digest.hexdigest() if digest is not None else ""
     raise Failure(i18n.ERR_REDIRECTS.fmt(n=MAX_HOPS, url=url))
 
 

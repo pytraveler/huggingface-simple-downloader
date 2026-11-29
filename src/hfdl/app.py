@@ -20,12 +20,9 @@ So `Filter: .safetensors` followed by `Select all` means "select all the
 safetensors", which is what a person typing that expects, and clearing the
 filter afterwards does not lose the selection.
 
-**The three history boxes are combo boxes, not fields with a button beside
-them.** Repository, mirror and save folder are all things whose answer is nearly
-always one of the last few, and a file dialog is four clicks to say something
-the program already knows. Browse is still there for the first time, and a
-right-click drops one entry or the lot - a menu rather than three more buttons
-on a window that has enough of them.
+**The three history boxes remember recent values.** A right-click drops one
+entry or the lot. The repository field also offers Paste and Copy, and a
+button clears the current text without clearing the history.
 
 Picking a repository out of its history also loads it. The list exists to save
 the second step as much as the first, and `<<ComboboxSelected>>` only fires on a
@@ -43,12 +40,13 @@ import threading
 import webbrowser
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from math import ceil
 
 from . import __version__, hub, i18n, manager as mgr, transfer
 from .config import MAX_THREADS, Settings
@@ -67,9 +65,18 @@ STATE_TEXT = {
     mgr.SKIPPED: i18n.ST_SKIPPED,
     mgr.FAILED: i18n.ST_FAILED,
     mgr.CANCELLED: i18n.ST_CANCELLED,
+    mgr.REMOVING: i18n.ST_REMOVING,
 }
 
 log = logging.getLogger("hfdl")
+
+
+@dataclass(frozen=True)
+class SaveOptions:
+    ref: hub.RepoRef
+    folder: Path
+    keep_structure: bool
+    save_sha256: bool
 
 
 class App(tk.Tk):
@@ -85,7 +92,7 @@ class App(tk.Tk):
         self.local: dict[str, tuple[int, bool]] = {}
         self.dir_files: dict[str, list[str]] = {}
         self.manager: mgr.Manager | None = None
-        self.queue_rows: set[str] = set()
+        self._save_options: SaveOptions | None = None
 
         self._i18n: list[tuple[Any, str, Text]] = []
         self._headings: list[tuple[ttk.Treeview, str, Text]] = []
@@ -103,6 +110,9 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
         self._build()
+        style = ttk.Style(self)
+        self._light_theme = "vista" if "vista" in style.theme_names() else style.theme_use()
+        self._apply_theme()
         self.retranslate()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(TICK, self._tick)
@@ -142,13 +152,24 @@ class App(tk.Tk):
 
         self._track(self._label(box, 0, 0), i18n.LBL_REPO)
         self.repo_var = tk.StringVar(value=self.settings.last_repo)
+        address = ttk.Frame(box)
+        address.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        address.columnconfigure(0, weight=1)
         self.repo_combo = ttk.Combobox(
-            box, textvariable=self.repo_var, values=self.settings.recent_repos
+            address, textvariable=self.repo_var, values=self.settings.recent_repos
         )
-        self.repo_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        self.repo_combo.grid(row=0, column=0, sticky="ew")
         self.repo_combo.bind("<Return>", lambda _e: self._fetch())
+        self.repo_combo.bind("<Control-KeyPress>", self._repo_shortcut)
         self.repo_combo.bind("<<ComboboxSelected>>", lambda _e: self.after_idle(self._fetch))
-        self._history_menu(self.repo_combo, "recent_repos")
+        self._history_menu(
+            self.repo_combo, "recent_repos",
+            ((i18n.MENU_PASTE, lambda: self.repo_combo.event_generate("<<Paste>>")),
+             (i18n.MENU_COPY, self._copy_repo)),
+        )
+        self.clear_repo_btn = ttk.Button(address, command=self._clear_repo)
+        self.clear_repo_btn.grid(row=0, column=1, padx=(4, 0))
+        self._track(self.clear_repo_btn, i18n.BTN_CLEAR_REPO)
 
         self.kind_var = tk.StringVar(value=self.settings.last_repo_type)
         kinds = ttk.Frame(box)
@@ -159,6 +180,10 @@ class App(tk.Tk):
             radio = ttk.Radiobutton(kinds, variable=self.kind_var, value=kind)
             radio.grid(row=0, column=col, padx=2)
             self._track(radio, text)
+        self.theme_var = tk.BooleanVar(value=self.settings.dark_theme)
+        self.theme_check = ttk.Checkbutton(kinds, variable=self.theme_var, command=self._switch_theme)
+        self.theme_check.grid(row=0, column=3, padx=(8, 0))
+        self._track(self.theme_check, i18n.CHK_DARK_THEME)
 
         self._track(self._label(box, 1, 0), i18n.LBL_REVISION)
         line = ttk.Frame(box)
@@ -236,7 +261,7 @@ class App(tk.Tk):
         show = ttk.Checkbutton(options, variable=self.show_token_var, command=self._toggle_token)
         show.grid(row=0, column=5, padx=4)
         self._track(show, i18n.CHK_SHOW_TOKEN)
-        self.token_hint = ttk.Label(options, foreground="#666666")
+        self.token_hint = ttk.Label(options)
         self.token_hint.grid(row=0, column=6, sticky="w", padx=8)
         self._track(self.token_hint, i18n.HINT_TOKEN)
 
@@ -253,6 +278,11 @@ class App(tk.Tk):
         insecure = ttk.Checkbutton(options, variable=self.no_verify_var, command=self._toggle_verify)
         insecure.grid(row=2, column=0, columnspan=7, sticky="w", pady=(4, 0))
         self._track(insecure, i18n.CHK_NO_VERIFY)
+
+        self.sha256_var = tk.BooleanVar(value=self.settings.save_sha256)
+        sha256 = ttk.Checkbutton(options, variable=self.sha256_var)
+        sha256.grid(row=3, column=0, columnspan=7, sticky="w", pady=(4, 0))
+        self._track(sha256, i18n.CHK_SAVE_SHA256)
         return box
 
     def _build_files(self, parent: ttk.Widget) -> ttk.Widget:
@@ -290,8 +320,6 @@ class App(tk.Tk):
         self._heading(self.tree, "#0", i18n.COL_NAME)
         self._heading(self.tree, "size", i18n.COL_SIZE)
         self._heading(self.tree, "local", i18n.COL_LOCAL)
-        self.tree.tag_configure("have", foreground="#1a7f37")
-        self.tree.tag_configure("part", foreground="#9a6700")
         self.tree.grid(row=1, column=0, sticky="nsew", padx=(4, 0), pady=(0, 4))
         scroll = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
         scroll.grid(row=1, column=1, sticky="ns", padx=(0, 4), pady=(0, 4))
@@ -318,13 +346,16 @@ class App(tk.Tk):
         self._heading(self.queue, "speed", i18n.QCOL_SPEED)
         self._heading(self.queue, "eta", i18n.QCOL_ETA)
         self._heading(self.queue, "state", i18n.QCOL_STATE)
-        self.queue.tag_configure("done", foreground="#1a7f37")
-        self.queue.tag_configure("failed", foreground="#b3261e")
-        self.queue.tag_configure("skipped", foreground="#666666")
         self.queue.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=4)
         scroll = ttk.Scrollbar(box, orient="vertical", command=self.queue.yview)
         scroll.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=4)
         self.queue.configure(yscrollcommand=scroll.set)
+        self.queue_path_var = tk.StringVar()
+        self.queue_path = ttk.Entry(box, textvariable=self.queue_path_var, state="readonly")
+        self.queue_path.grid(row=1, column=0, columnspan=2, sticky="ew", padx=4, pady=(0, 4))
+        self.queue.bind("<<TreeviewSelect>>", self._show_queue_path)
+        self.queue.bind("<Double-Button-1>", self._open_queue_folder)
+        self.queue_path.bind("<Double-Button-1>", self._open_queue_folder)
         return box
 
     def _build_actions(self) -> ttk.Widget:
@@ -377,7 +408,10 @@ class App(tk.Tk):
         self._headings.append((tree, column, text))
         tree.heading(column, text=text(self.lang))
 
-    def _history_menu(self, widget: ttk.Combobox, attr: str) -> None:
+    def _history_menu(
+        self, widget: ttk.Combobox, attr: str,
+        edit_actions: tuple[tuple[Text, Callable[[], None]], ...] = (),
+    ) -> None:
         """Right-click a history box to drop one entry or the lot.
 
         A menu rather than a button per list: three more buttons on a window
@@ -395,11 +429,16 @@ class App(tk.Tk):
             setattr(self.settings, attr, [])
             self._refresh_history()
 
-        for index, (text, command) in enumerate(
-            ((i18n.MENU_FORGET_ONE, forget_one), (i18n.MENU_FORGET_ALL, forget_all))
-        ):
+        def add(text: Text, command: Callable[[], None]) -> None:
             menu.add_command(label=text(self.lang), command=command)
-            self._menu_items.append((menu, index, text))
+            self._menu_items.append((menu, menu.index("end"), text))
+
+        for text, command in edit_actions:
+            add(text, command)
+        if edit_actions:
+            menu.add_separator()
+        add(i18n.MENU_FORGET_ONE, forget_one)
+        add(i18n.MENU_FORGET_ALL, forget_all)
 
         def popup(event: tk.Event) -> None:
             try:
@@ -408,6 +447,35 @@ class App(tk.Tk):
                 menu.grab_release()
 
         widget.bind("<Button-3>", popup)
+
+    def _repo_shortcut(self, event: tk.Event) -> str | None:
+        key = event.keysym
+        # Windows reports a Latin virtual key even when Tk sees a Cyrillic keysym.
+        if key in ("v", "V", "Cyrillic_em", "Cyrillic_EM", "м", "М") or (
+            sys.platform == "win32" and event.keycode == 0x56
+        ):
+            self.repo_combo.event_generate("<<Paste>>")
+            return "break"
+        if key in ("c", "C", "Cyrillic_es", "Cyrillic_ES", "с", "С") or (
+            sys.platform == "win32" and event.keycode == 0x43
+        ):
+            self._copy_repo()
+            return "break"
+        return None
+
+    def _copy_repo(self) -> None:
+        text = self.repo_var.get()
+        if self.repo_combo.selection_present():
+            first = self.repo_combo.index("sel.first")
+            last = self.repo_combo.index("sel.last")
+            text = self.tk.call("string", "range", text, first, last - 1)
+        if text:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+
+    def _clear_repo(self) -> None:
+        self.repo_var.set("")
+        self.repo_combo.focus_set()
 
     def _refresh_history(self) -> None:
         """Re-fill every history drop-down from the settings, and write them out."""
@@ -440,6 +508,69 @@ class App(tk.Tk):
         self.retranslate()
         self._say(i18n.MSG_LANG_SWITCHED)
 
+    def _switch_theme(self) -> None:
+        self.settings.dark_theme = self.theme_var.get()
+        self._apply_theme()
+        self.settings.save()
+
+    def _apply_theme(self) -> None:
+        style = ttk.Style(self)
+        dark = self.settings.dark_theme
+        if dark and "hfdl-dark" not in style.theme_names():
+            style.theme_create("hfdl-dark", parent="clam", settings={
+                ".": {
+                    "configure": {
+                        "background": "#262a30", "foreground": "#edf0f3",
+                        "fieldbackground": "#191c21", "bordercolor": "#4b515b",
+                        "lightcolor": "#343a43", "darkcolor": "#262a30",
+                        "troughcolor": "#191c21", "selectbackground": "#304f78",
+                        "selectforeground": "#ffffff", "insertcolor": "#edf0f3",
+                        "arrowcolor": "#edf0f3", "focuscolor": "#93bbeb",
+                    },
+                    "map": {"foreground": [("disabled", "#89939f")]},
+                },
+                "TButton": {"map": {"background": [("pressed", "#4a5462"), ("active", "#373e48")]}},
+                "TEntry": {"map": {"fieldbackground": [("readonly", "#21252b")]}},
+                "TCombobox": {"map": {"fieldbackground": [("readonly", "#21252b")]}},
+                "Treeview": {
+                    "configure": {"background": "#191c21"},
+                    "map": {
+                        "background": [("selected", "#304f78")],
+                        "foreground": [("selected", "#ffffff")],
+                    },
+                },
+                "Treeview.Heading": {"map": {"background": [("active", "#373e48")]}},
+                "Horizontal.TProgressbar": {"configure": {"background": "#629bda"}},
+            })
+        style.theme_use("hfdl-dark" if dark else self._light_theme)
+        # Tk 8.6 uses a fixed row height unless scaled to the font explicitly.
+        line = font.nametofont("TkDefaultFont").metrics("linespace")
+        style.configure("Treeview", rowheight=line + self.winfo_pixels("4p"))
+        self.configure(background=style.lookup("TFrame", "background"))
+
+        surface, text, accent, muted = (
+            ("#191c21", "#edf0f3", "#304f78", "#adb6c2") if dark
+            else ("#fbfbfb", "#202020", "#0078d7", "#666666")
+        )
+        for option, value in (
+            ("background", surface), ("foreground", text),
+            ("selectBackground", accent), ("selectForeground", "#ffffff"),
+        ):
+            self.option_add("*TCombobox*Listbox." + option, value)
+        self.log_text.configure(
+            background=surface, foreground=text, selectbackground=accent, selectforeground="#ffffff"
+        )
+        for menu in {menu for menu, _index, _text in self._menu_items}:
+            menu.configure(background=surface, foreground=text,
+                           activebackground=accent, activeforeground="#ffffff")
+        self.token_hint.configure(foreground=muted)
+        ok = "#83ce91" if dark else "#1a7f37"
+        self.tree.tag_configure("have", foreground=ok)
+        self.tree.tag_configure("part", foreground="#e6bc66" if dark else "#9a6700")
+        self.queue.tag_configure("done", foreground=ok)
+        self.queue.tag_configure("failed", foreground="#ffaaa1" if dark else "#b3261e")
+        self.queue.tag_configure("skipped", foreground=muted)
+
     def _endpoint_values(self) -> list[str]:
         """The mirror drop-down: the ones everybody uses, then the ones you have."""
         seen: set[str] = set()
@@ -451,7 +582,7 @@ class App(tk.Tk):
         return out
 
     def _fetch(self) -> None:
-        if self._busy:
+        if self._busy or self._was_running:
             return
         try:
             endpoint = hub.normalise_endpoint(self.endpoint_var.get())
@@ -470,7 +601,7 @@ class App(tk.Tk):
             ref = replace(ref, revision=revision)
 
         self._busy = True
-        self.fetch_btn.configure(state="disabled")
+        self._buttons(running=False)
         if ref.modelscope:
             self._say(i18n.MSG_MODELSCOPE.fmt(url=ref.endpoint))
         elif ref.mirrored:
@@ -618,6 +749,7 @@ class App(tk.Tk):
         for iid in self.tree.selection():
             self._toggle(iid, refresh=False)
         self._refresh_marks()
+        self._sync_selection()
         return "break"
 
     def _toggle(self, iid: str, refresh: bool = True) -> None:
@@ -635,6 +767,7 @@ class App(tk.Tk):
                 self.checked.update(inside)
         if refresh:
             self._refresh_marks()
+            self._sync_selection()
 
     def _bulk(self, what: str) -> None:
         visible = set(self._visible())
@@ -645,6 +778,7 @@ class App(tk.Tk):
         else:
             self.checked ^= visible
         self._refresh_marks()
+        self._sync_selection()
 
     def _fold(self, open_: bool) -> None:
         for iid in self._all_nodes():
@@ -704,9 +838,16 @@ class App(tk.Tk):
         base = self._target_dir()
         self.local = {}
         if base and self.by_rel:
+            planned = {}
+            options = self._save_options
+            if (
+                options and self.manager and options.ref == self.ref
+                and options.folder == base.absolute() and options.keep_structure == self.structure_var.get()
+            ):
+                planned = {job.path: job.dest for job in self.manager.snapshot().jobs}
             for rel, remote in self.by_rel.items():
                 try:
-                    dest = transfer.safe_destination(base, self._save_rel(rel))
+                    dest = planned.get(remote.path) or transfer.safe_destination(base, self._save_rel(rel))
                 except Failure:
                     continue
                 try:
@@ -733,14 +874,18 @@ class App(tk.Tk):
             base = self._base_dir()   # the repository folder is made on Download
         if base is None or not base.exists():
             return
+        self._open_directory(base)
+
+    @staticmethod
+    def _open_directory(folder: Path) -> None:
         opener = {"win32": None, "darwin": "open"}.get(sys.platform, "xdg-open")
         try:
             if opener is None:
-                os.startfile(base)  # type: ignore[attr-defined]
+                os.startfile(folder)  # type: ignore[attr-defined]
             else:
-                subprocess.Popen([opener, str(base)])
+                subprocess.Popen([opener, str(folder)])
         except OSError as exc:
-            log.info("could not open %s: %s", base, exc)
+            log.info("could not open %s: %s", folder, exc)
 
     def _forget_paths(self) -> None:
         self.settings.forget_paths()
@@ -761,7 +906,7 @@ class App(tk.Tk):
             self._say(i18n.MSG_NO_VERIFY)
 
     def _start(self) -> None:
-        if self.manager and self.manager.running:
+        if self._busy or self._was_running:
             return
         if not self.ref or not self.by_rel:
             self._fail(i18n.ERR_NO_REPO)
@@ -773,53 +918,60 @@ class App(tk.Tk):
         if base is None:
             self._fail(i18n.ERR_NO_FOLDER)
             return
-        target = self._target_dir() or base
+        target = (self._target_dir() or base).absolute()
         try:
             target.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._fail(i18n.ERR_BAD_FOLDER.fmt(folder=target, err=exc))
             return
 
+        options = SaveOptions(self.ref, target, self.structure_var.get(), self.sha256_var.get())
         try:
-            jobs = self._jobs(target)
-        except Failure as exc:
-            self._fail(exc.text)
+            jobs = self._jobs(options, self.checked)
+        except (Failure, OSError) as exc:
+            self._fail(exc.text if isinstance(exc, Failure) else i18n.ERR_NETWORK.fmt(err=exc))
             return
 
         self.settings.remember_path(str(base))
         self.settings.threads = max(1, min(MAX_THREADS, int(self.threads_var.get() or 3)))
         self.settings.keep_structure = self.structure_var.get()
         self.settings.repo_folder = self.repo_folder_var.get()
+        self.settings.save_sha256 = self.sha256_var.get()
         self.settings.token = self.token_var.get().strip()
         self._refresh_history()
 
-        self.manager = mgr.Manager(
+        manager = mgr.Manager(
             token=hub.token_for(self.ref, self.settings.token),
             threads=self.settings.threads,
             verify=self.settings.verify_ssl,
         )
         try:
-            self.manager.start(jobs)
-        except Failure as exc:
-            self._fail(exc.text)
+            manager.start(jobs)
+        except (Failure, OSError) as exc:
+            self._fail(exc.text if isinstance(exc, Failure) else i18n.ERR_NETWORK.fmt(err=exc))
             return
 
-        self._fill_queue(jobs)
+        self.manager = manager
+        self._save_options = options
+        self._was_running = True
+        self.queue.delete(*self.queue.get_children())
+        self._paint(manager.snapshot())
         self._say(i18n.MSG_START.fmt(
             n=len(jobs), size=human_size(sum(j.size or 0 for j in jobs))
         ))
         self._buttons(running=True)
 
-    def _jobs(self, base: Path) -> list[mgr.Job]:
+    def _jobs(
+        self, options: SaveOptions, selected: set[str], existing: tuple[mgr.Job, ...] = (),
+    ) -> list[mgr.Job]:
         """Turn the tick marks into a work list.
 
         Flattening can make two files fight over one name (`config.json` in two
         subfolders); those keep their subfolder rather than silently overwriting
         each other, and the log says so.
         """
-        assert self.ref is not None
-        chosen = sorted(rel for rel in self.checked if rel in self.by_rel)
-        flat = not self.structure_var.get()
+        chosen = sorted(rel for rel in selected if rel in self.by_rel)
+        flat = not options.keep_structure
         clashes: set[str] = set()
         if flat:
             seen: dict[str, str] = {}
@@ -828,21 +980,71 @@ class App(tk.Tk):
                 if name in seen:
                     clashes.update((rel, seen[name]))
                 seen[name] = rel
-            if clashes:
-                self._say(i18n.WARN_FLAT_CLASH.fmt(n=len(clashes)))
 
+        reserved: set[Path] = set()
+        directories: set[Path] = set()
+
+        def reserve(path: Path) -> None:
+            reserved.add(path)
+            directories.update(path.parents)
+
+        def occupied(path: Path) -> bool:
+            return path in reserved or path in directories or not reserved.isdisjoint(path.parents)
+
+        for job in existing:
+            reserve(job.dest)
+            reserve(transfer.part_path(job.dest))
+            if job.sha256_url:
+                reserve(transfer.sha256_path(job.dest))
         jobs = []
         for rel in chosen:
             remote = self.by_rel[rel]
             save_as = rel if (not flat or rel in clashes) else rel.rsplit("/", 1)[-1]
+            dest = transfer.safe_destination(options.folder, save_as)
+            if save_as != rel and (occupied(dest) or occupied(transfer.part_path(dest))):
+                clashes.add(rel)
+                save_as = rel
+                dest = transfer.safe_destination(options.folder, rel)
+            for path in (dest, transfer.part_path(dest)):
+                if occupied(path):
+                    raise Failure(i18n.ERR_QUEUE_PATH.fmt(path=path))
+                reserve(path)
             jobs.append(mgr.Job(
                 path=remote.path,
                 rel=save_as,
-                url=hub.download_url(self.ref, remote.path),
-                dest=transfer.safe_destination(base, save_as),
+                url=hub.download_url(options.ref, remote.path),
+                dest=dest,
                 size=remote.size,
             ))
+        if clashes:
+            self._say(i18n.WARN_FLAT_CLASH.fmt(n=len(clashes)))
+        if options.save_sha256 and not options.ref.modelscope:
+            for job in jobs:
+                if job.dest.suffix.lower() == ".sha256":
+                    continue
+                sidecar = transfer.sha256_path(job.dest)
+                if occupied(sidecar):
+                    self._say(i18n.WARN_SHA256_COLLISION.fmt(name=sidecar.name))
+                else:
+                    job.sha256_url = hub.file_page_url(options.ref, job.path)
         return jobs
+
+    def _sync_selection(self) -> None:
+        if not (self._was_running and self.manager and self._save_options):
+            return
+        existing = self.manager.snapshot().jobs
+        known = {job.path for job in existing}
+        selected = {self.by_rel[rel].path for rel in self.checked}
+        new = {rel for rel in self.checked if self.by_rel[rel].path not in known}
+        try:
+            jobs = self._jobs(self._save_options, new, existing) if new else []
+        except (Failure, OSError) as exc:
+            self._say(exc.text if isinstance(exc, Failure) else i18n.ERR_NETWORK.fmt(err=exc))
+            jobs = []
+        try:
+            self.manager.select(selected, jobs)
+        except (Failure, OSError) as exc:
+            self._say(exc.text if isinstance(exc, Failure) else i18n.ERR_NETWORK.fmt(err=exc))
 
     def _pause(self) -> None:
         if not self.manager or not self.manager.running:
@@ -869,42 +1071,68 @@ class App(tk.Tk):
             self.stop_btn.configure(state="disabled")
 
     def _buttons(self, running: bool) -> None:
-        self.start_btn.configure(state="disabled" if running else "normal")
+        self.start_btn.configure(state="disabled" if running or self._busy else "normal")
         self.pause_btn.configure(state="normal" if running else "disabled")
         self.stop_btn.configure(state="normal" if running else "disabled")
         self.fetch_btn.configure(state="disabled" if running or self._busy else "normal")
 
-    def _fill_queue(self, jobs: list[mgr.Job]) -> None:
-        self.queue.delete(*self.queue.get_children())
-        self.queue_rows = set()
-        for job in jobs:
-            self.queue.insert("", "end", iid=job.rel, text=job.rel,
-                              values=("", human_size(job.size), "", "", i18n.ST_PENDING(self.lang)))
-            self.queue_rows.add(job.rel)
+    def _show_queue_path(self, _event: tk.Event | None = None) -> None:
+        selected = self.queue.selection()
+        path = self.queue.item(selected[0], "text") if selected else ""
+        if path != self.queue_path_var.get():
+            self.queue_path_var.set(path)
+
+    def _open_queue_folder(self, event: tk.Event) -> str | None:
+        if event.widget is self.queue:
+            if self.queue.identify_region(event.x, event.y) != "tree":
+                return None
+            row = self.queue.identify_row(event.y)
+            path = self.queue.item(row, "text") if row else ""
+        else:
+            path = self.queue_path_var.get()
+        if not path:
+            return None
+
+        for folder in Path(path).parents:
+            if folder.is_dir():
+                self._open_directory(folder)
+                break
+        return "break"
 
     def _paint(self, snap: mgr.Snapshot) -> None:
         self._last = snap
-        for job in snap.jobs:
-            if job.rel not in self.queue_rows:
-                continue
+        jobs = {job.path: job for job in snap.jobs if job.state != mgr.REMOVED}
+        rows = set(self.queue.get_children())
+        removed = rows - jobs.keys()
+        if removed:
+            self.queue.delete(*removed)
+        now = transfer.now()
+        for job in jobs.values():
+            if job.path not in rows:
+                self.queue.insert("", "end", iid=job.path, text=str(job.dest))
             state = STATE_TEXT.get(job.state, i18n.ST_PENDING)
             if job.state == mgr.RUNNING and snap.paused:
                 state = i18n.ST_PAUSED
+            if job.cancel_at is not None:
+                state = i18n.ST_CANCEL_PENDING.fmt(seconds=max(1, ceil(job.cancel_at - now)))
             eta = ""
             if job.state == mgr.RUNNING and job.speed > 0 and job.size:
                 eta = human_eta(max(0, job.size - job.done) / job.speed, self.lang)
             tag = {mgr.DONE: "done", mgr.SKIPPED: "skipped",
                    mgr.FAILED: "failed", mgr.CANCELLED: "failed"}.get(job.state, "")
-            self.queue.item(job.rel, values=(
+            self.queue.item(job.path, values=(
                 percent(job.done, job.size or job.total),
                 human_size(job.size or job.total),
                 human_speed(job.speed) if job.state == mgr.RUNNING else "",
                 eta,
                 state(self.lang) if not job.error else f"{state(self.lang)}: {job.error(self.lang)}",
             ), tags=(tag,) if tag else ())
+        if jobs and not self.queue.selection():
+            self.queue.selection_set(next(iter(jobs)))
+        self._show_queue_path()
 
         self.bar.configure(value=snap.fraction * 1000)
-        if not snap.jobs:
+        if not jobs:
             self.overall.configure(text=i18n.OVERALL_IDLE(self.lang))
         elif snap.paused:
             self.overall.configure(text=i18n.OVERALL_PAUSED.fmt(
@@ -928,25 +1156,43 @@ class App(tk.Tk):
                 elif kind == "error":
                     self._busy = False
                     self._fail(payload)
-                self._buttons(running=bool(self.manager and self.manager.running))
+                self._buttons(running=self._was_running)
         except queue.Empty:
             pass
 
         if self.manager:
+            self.manager.cancel_due()
             try:
                 while True:
                     self._say(self.manager.events.get_nowait())
             except queue.Empty:
                 pass
-            running = self.manager.running
-            self._paint(self.manager.snapshot())
-            if self._was_running and not running:
+            snapshot = self.manager.snapshot()
+            self._paint(snapshot)
+            finished = self._was_running and not snapshot.running
+            self._was_running = snapshot.running
+            if finished:
                 self._buttons(running=False)
                 self._pause_caption()
+                self._keep_cancelled_parts(snapshot)
                 self._refresh_local()
-            self._was_running = running
 
         self.after(TICK, self._tick)
+
+    def _keep_cancelled_parts(self, snapshot: mgr.Snapshot) -> None:
+        parts = [
+            transfer.part_path(job.dest) for job in snapshot.jobs if job.state == mgr.REMOVED
+        ]
+        parts = [path for path in parts if path.is_file()]
+        if parts and not messagebox.askyesno(
+            i18n.ASK_KEEP_PARTS_TITLE(self.lang), i18n.ASK_KEEP_PARTS.fmt(n=len(parts))(self.lang),
+            default=messagebox.YES, parent=self,
+        ):
+            for path in parts:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self._say(i18n.ERR_DELETE_PART.fmt(path=path, err=exc))
 
     def _say(self, text: Text) -> None:
         log.info(text.en)
@@ -970,6 +1216,7 @@ class App(tk.Tk):
         self.settings.threads = max(1, min(MAX_THREADS, int(self.threads_var.get() or 3)))
         self.settings.keep_structure = self.structure_var.get()
         self.settings.repo_folder = self.repo_folder_var.get()
+        self.settings.save_sha256 = self.sha256_var.get()
         self.settings.token = self.token_var.get().strip()
         self.settings.last_repo = self.repo_var.get().strip()
         self.settings.lang = self.lang
@@ -1011,29 +1258,10 @@ def _dpi() -> None:
         pass
 
 
-def _theme(app: tk.Tk) -> None:
-    """The native look, with list rows as tall as the text in them.
-
-    Tk 8.6 gives a Treeview row a flat 20 pixels whatever the font, while `_dpi`
-    lets the font grow with the Windows scale: at 150% a line of Segoe UI 9 is
-    25 pixels and every file name loses its lower half. The row is the line
-    plus 4 points, which at 100% is the same 20 pixels as before.
-    """
-    try:
-        style = ttk.Style(app)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        line = font.nametofont("TkDefaultFont").metrics("linespace")
-        style.configure("Treeview", rowheight=line + app.winfo_pixels("4p"))
-    except tk.TclError:
-        pass
-
-
 def main() -> int:
     _setup_logging()
     log.info("hf-simple-downloader %s", __version__)
     _dpi()
     app = App()
-    _theme(app)
     app.mainloop()
     return 0

@@ -102,6 +102,10 @@ TYPE_SPACE = Text("Space", "Space")
 BTN_OPEN_PAGE = Text("Open on the site", "Открыть на сайте")
 MENU_FORGET_ONE = Text("Forget this entry", "Забыть эту строку")
 MENU_FORGET_ALL = Text("Clear the history", "Очистить историю")
+MENU_PASTE = Text("Paste", "Вставить")
+MENU_COPY = Text("Copy", "Копировать")
+BTN_CLEAR_REPO = Text("Clear", "Очистить")
+CHK_DARK_THEME = Text("Dark theme", "Тёмная тема")
 
 COL_NAME = Text("File", "Файл")
 COL_SIZE = Text("Size", "Размер")
@@ -151,9 +155,10 @@ CHK_NO_VERIFY = Text(
     "Do not check HTTPS certificates (antivirus or proxy in the way)",
     "Не проверять HTTPS-сертификаты (мешает антивирус или прокси)",
 )
+CHK_SAVE_SHA256 = Text("Save .sha256 (Hugging Face)", "Сохранять .sha256 (Hugging Face)")
 TITLE_CHOOSE_FOLDER =Text("Where to save the files", "Куда сохранять файлы")
 
-QCOL_FILE = Text("File", "Файл")
+QCOL_FILE = Text("Local path", "Локальный путь")
 QCOL_DONE = Text("Progress", "Прогресс")
 QCOL_SIZE = Text("Size", "Размер")
 QCOL_SPEED = Text("Speed", "Скорость")
@@ -167,6 +172,8 @@ ST_DONE = Text("done", "готово")
 ST_SKIPPED = Text("already there", "уже было")
 ST_FAILED = Text("failed", "ошибка")
 ST_CANCELLED = Text("stopped", "остановлено")
+ST_CANCEL_PENDING = Text("Cancelling in {seconds} s", "Отмена через {seconds} с")
+ST_REMOVING = Text("Cancelling…", "Отменяется…")
 
 BTN_START = Text("Download", "Скачать")
 BTN_PAUSE = Text("Pause", "Пауза")
@@ -196,8 +203,32 @@ MSG_NO_FILES = Text(
     "По этому пути в репозитории файлов нет.",
 )
 MSG_START = Text("Downloading {n} files, {size}", "Качаю {n} файлов, {size}")
+MSG_ADDED = Text("Added to queue: {n}", "Добавлено в очередь: {n}")
+MSG_REMOVED = Text("Removed from queue: {name}", "Убрано из очереди: {name}")
+ASK_KEEP_PARTS_TITLE = Text("Cancelled downloads", "Отменённые загрузки")
+ASK_KEEP_PARTS = Text(
+    "Keep the partial files from cancelled downloads ({n}) so they can be resumed? "
+    "Choose No to delete them.",
+    "Оставить недокачанные файлы отменённых загрузок ({n}), чтобы продолжить позже? "
+    "Если выбрать «Нет», они будут удалены.",
+)
+ERR_DELETE_PART = Text(
+    "Could not delete {path}: {err}", "Не удалось удалить {path}: {err}"
+)
+ERR_QUEUE_PATH = Text(
+    "The current queue already uses {path}. Choose a different folder for this file.",
+    "Текущая очередь уже использует {path}. Выберите другую папку для этого файла.",
+)
 MSG_RESUME_FILE = Text("Resuming {name} from {size}", "Докачиваю {name} с {size}")
 MSG_DONE_FILE = Text("Done: {name}", "Готово: {name}")
+WARN_SHA256_SIDECAR = Text(
+    "Could not save {name}: {err}",
+    "Не удалось сохранить {name}: {err}",
+)
+WARN_SHA256_COLLISION = Text(
+    "Could not save {name}: the path is used by another selected download.",
+    "Не удалось сохранить {name}: этот путь нужен для другого выбранного файла.",
+)
 MSG_SKIP_FILE = Text("Already there: {name}", "Уже на месте: {name}")
 MSG_FAIL_FILE = Text("Failed: {name} - {err}", "Ошибка: {name} - {err}")
 MSG_PAUSED = Text("Paused.", "Пауза.")
@@ -225,6 +256,10 @@ WARN_FLAT_CLASH = Text(
 ERR_NO_REPO = Text(
     "Type a repository name or paste a link first.",
     "Сначала укажите репозиторий или вставьте ссылку.",
+)
+ERR_SHA256_MISMATCH = Text(
+    "SHA-256 mismatch for {name}. Download again to retry.",
+    "SHA-256 файла {name} не совпадает. Скачайте файл заново.",
 )
 ERR_NO_SELECTION = Text("No file is selected.", "Не выбран ни один файл.")
 ERR_NO_FOLDER = Text(

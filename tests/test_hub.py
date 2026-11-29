@@ -79,6 +79,13 @@ def test_download_url_quotes_awkward_names():
     )
 
 
+def test_file_page_url_uses_hugging_face_and_quotes_the_path():
+    ref = hub.RepoRef("dataset", "org/data", "refs/pr/12", endpoint="https://hf-mirror.com")
+    assert hub.file_page_url(ref, "folder/a file #1.parquet") == (
+        "https://huggingface.co/datasets/org/data/blob/refs%2Fpr%2F12/folder/a%20file%20%231.parquet"
+    )
+
+
 def test_download_url_by_kind():
     assert hub.download_url(hub.RepoRef("dataset", "squad", "main", ""), "x.json").startswith(
         "https://huggingface.co/datasets/squad/resolve/main/"

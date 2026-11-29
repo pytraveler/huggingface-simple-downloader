@@ -592,9 +592,19 @@ def download_url(ref: RepoRef, path: str) -> str:
             ref.endpoint, "models", ref.repo_id, "resolve",
             quote(ref.revision, safe="/"), quote(path, safe="/"),
         ])
+    return _hf_file_url(ref, ref.endpoint, "resolve", path)
+
+
+def file_page_url(ref: RepoRef, path: str) -> str:
+    """The Hugging Face page for a file, with its size and checksum metadata."""
+    return _hf_file_url(ref, DEFAULT_ENDPOINT, "blob", path)
+
+
+def _hf_file_url(ref: RepoRef, endpoint: str, route: str, path: str) -> str:
     prefix = _URL_PREFIX[ref.kind]
-    parts = [ref.endpoint] + ([prefix] if prefix else [])
-    parts += [ref.repo_id, "resolve", quote(ref.revision, safe="/"), quote(path, safe="/")]
+    parts = [endpoint] + ([prefix] if prefix else [])
+    revision = quote(ref.revision, safe="" if route == "blob" else "/")
+    parts += [ref.repo_id, route, revision, quote(path, safe="/")]
     return "/".join(parts)
 
 
